@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 type config struct {
@@ -350,22 +351,30 @@ func archive(compressor string, zstdLevel int, src, dst string) error {
 	}
 }
 
-// rsync creates the destination directory and transfers only archive files into
-// it. No recursion, no other files — the source subfolders stay behind.
+// rsync creates the destination directory (mirroring the source dir's
+// permissions and ownership) and transfers only archive files into it.
+// No recursion, no other files — the source subfolders stay behind.
 func rsync(compressor string, src, dst string) error {
-	if err := os.MkdirAll(dst, 0755); err != nil {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("stat src: %w", err)
+	}
+	_, dstErr := os.Stat(dst)
+	dstExists := dstErr == nil
+
+	if err := os.MkdirAll(dst, srcInfo.Mode()); err != nil {
 		return fmt.Errorf("mkdir dst: %w", err)
 	}
+	// Mirror ownership only if we just created the directory.
+	if !dstExists {
+		if stat, ok := srcInfo.Sys().(*syscall.Stat_t); ok {
+			if err := os.Lchown(dst, int(stat.Uid), int(stat.Gid)); err != nil {
+				return fmt.Errorf("chown dst: %w", err)
+			}
+		}
+	}
+
 	ext := archiveExt(compressor)
-	cmd := exec.Command("rsync",
-		"--numeric-ids",
-		"--no-recursive",           // flat transfer only
-		"--files-from=-",           // read file list from stdin
-		"--include=*"+ext,          // archive files only
-		strings.TrimRight(src, "/"),
-		dst+"/",
-	)
-	// Build the list of archive files to send via stdin
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return fmt.Errorf("reading src: %w", err)
@@ -376,6 +385,13 @@ func rsync(compressor string, src, dst string) error {
 			names = append(names, e.Name())
 		}
 	}
+	cmd := exec.Command("rsync",
+		"--numeric-ids",
+		"--no-recursive",
+		"--files-from=-",
+		strings.TrimRight(src, "/"),
+		dst+"/",
+	)
 	cmd.Stdin = strings.NewReader(strings.Join(names, "\n"))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
