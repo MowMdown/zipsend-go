@@ -1,78 +1,103 @@
+````markdown
 # zipsend
 
-A command-line tool written in Go that archives subfolders individually and transfers only the resulting archive files to a destination using rsync.
+A command-line tool written in Go that archives directories into compressed tar archives and transfers only the resulting archive files to a destination using rsync.
 
-It is designed for exporting large directory trees as compressed archives while preserving ownership, permissions, ACLs, and extended attributes inside each archive.
+It is designed for exporting large directory trees while preserving ownership, permissions, ACLs, and extended attributes inside each archive.
 
 ## How it works
 
-Given a source directory, zipsend expects the following structure:
-
-```text
-/mnt/cache/
-  appdata/
-    plex/
-    nginx/
-    immich/
-  games/
-    roms/
-    saves/
-  photos/
-    2023/
-    2024/
-```
-
-It archives each subfolder one level deep under every top-level directory.
-
-For example:
-
-- `appdata/plex` → `appdata/plex.tar.gz`
-- `appdata/nginx` → `appdata/nginx.tar.gz`
-- `games/roms` → `games/roms.tar.gz`
-
-Archives are created alongside the original folders.
-
-After all archives have been created, zipsend creates matching top-level directories at the destination (if necessary) and transfers **only the archive files**. The original directories are never transferred or deleted.
-
-## Destination layout
+By default, zipsend archives each **top-level directory** under the source directory.
 
 Given:
 
 ```text
-/mnt/cache/
-  appdata/
-    plex/
-    nginx/
-  games/
-    roms/
+/mnt/cache
+├── appdata/
+├── games/
+└── photos/
 ```
 
-After archiving:
+zipsend creates:
 
 ```text
-/mnt/cache/
-  appdata/
-    plex/
-    nginx/
-    plex.tar.zst
-    nginx.tar.zst
-  games/
-    roms/
-    roms.tar.zst
+/mnt/cache
+├── appdata/
+├── games/
+├── photos/
+├── appdata.tar.zst
+├── games.tar.zst
+└── photos.tar.zst
 ```
+
+Only the generated archive files are transferred to the destination.
+
+### Subfolder mode
+
+Using `--sub` changes the behavior to archive the immediate subdirectories beneath each top-level directory.
+
+Given:
+
+```text
+/mnt/cache
+├── appdata/
+│   ├── plex/
+│   └── nginx/
+└── games/
+    ├── roms/
+    └── saves/
+```
+
+zipsend creates:
+
+```text
+/mnt/cache
+├── appdata/
+│   ├── plex/
+│   ├── nginx/
+│   ├── plex.tar.zst
+│   └── nginx.tar.zst
+└── games/
+    ├── roms/
+    ├── saves/
+    ├── roms.tar.zst
+    └── saves.tar.zst
+```
+
+This matches the behavior of previous releases.
+
+---
+
+## Destination layout
+
+### Default mode
 
 Destination:
 
 ```text
-/mnt/disk5/
-  appdata/
-    plex.tar.zst
-    nginx.tar.zst
-  games/
-    roms.tar.zst
+/mnt/disk5
+├── appdata.tar.zst
+├── games.tar.zst
+└── photos.tar.zst
 ```
 
-Only the archive files are transferred.
+### Using `--sub`
+
+Destination:
+
+```text
+/mnt/disk5
+├── appdata/
+│   ├── plex.tar.zst
+│   └── nginx.tar.zst
+└── games/
+    ├── roms.tar.zst
+    └── saves.tar.zst
+```
+
+Only archive files are transferred.
+
+---
 
 ## Requirements
 
@@ -81,11 +106,15 @@ Only the archive files are transferred.
 - `rsync` available in `PATH`
 - `zstd` available in `PATH` (only required when using `--c=zstd`)
 
+---
+
 ## Building
 
 ```bash
 go build -o zipsend zipsend.go
 ```
+
+---
 
 ## Usage
 
@@ -97,16 +126,17 @@ zipsend --src=<path> --dst=<path> [options]
 
 | Flag | Description |
 |------|-------------|
-| `--src=<path>` | Source root directory. Subfolders one level deep under each top-level directory are individually archived. |
-| `--dst=<path>` | Destination root directory. Matching top-level directories are created here and only the generated archive files are transferred. |
+| `--src=<path>` | Source root directory. |
+| `--dst=<path>` | Destination root directory. |
 
 ### Options
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--sub` | off | Archive immediate subdirectories instead of top-level directories. |
 | `--c=<compressor>` | `gzip` | Compressor to use. See compressor options below. |
-| `--jobs=N` | `1` | Number of subfolders to archive in parallel. Each job runs its own archive process. |
-| `--no-preserve` | off | Overwrite existing archives. Without this flag, any subfolder that already has an archive is skipped. |
+| `--jobs=N` | `1` | Number of folders to archive in parallel. Each job runs its own archive process. |
+| `--no-preserve` | off | Overwrite existing archives. Without this flag, folders with existing archives are skipped. |
 | `--dry-run` | off | Preview what would be archived and transferred. No files are created or copied. |
 | `--help` | | Print usage information. |
 
@@ -115,7 +145,7 @@ zipsend --src=<path> --dst=<path> [options]
 | Value | Description |
 |-------|-------------|
 | `gzip` | Standard gzip compression. No additional dependencies. |
-| `zstd` | zstd at default level 3. Good balance of speed and compression. |
+| `zstd` | zstd using the default level (3). |
 | `zstd:N` | zstd at a specific level, where `N` is between 1 and 19. |
 
 zstd level reference:
@@ -123,16 +153,18 @@ zstd level reference:
 | Level | Characteristic |
 |-------|----------------|
 | `1` | Fastest, least compression |
-| `3` | Default balance (same as `zstd`) |
+| `3` | Default balance |
 | `6` | Better compression, moderate speed cost |
-| `9` | Good compression, slower |
+| `9` | High compression |
 | `19` | Maximum compression, slowest |
 
-When using multiple archive jobs with zstd, each archive process uses a single zstd thread (`-T1`) to avoid CPU contention. If running only one job, higher compression levels may provide better results.
+When using multiple archive jobs with zstd, each archive process uses a single compression thread (`-T1`) to avoid CPU contention.
+
+---
 
 ## rsync behavior
 
-After archiving completes, zipsend uses rsync to transfer **only archive files**.
+After archiving completes, zipsend transfers **only archive files** using rsync.
 
 Internally it uses:
 
@@ -142,53 +174,93 @@ Internally it uses:
 --files-from=-
 ```
 
-This means:
+### Default mode
 
-- only `*.tar.gz` or `*.tar.zst` files are transferred
+The source root is synchronized directly to the destination root:
+
+```text
+/mnt/cache/
+    ↓
+/mnt/disk5/
+```
+
+Only archive files (`*.tar.gz` or `*.tar.zst`) are transferred.
+
+### Using `--sub`
+
+Each top-level directory is synchronized separately, preserving the directory layout while transferring only the archive files.
+
+In both modes:
+
+- only archive files are transferred
 - original directories are never copied
 - destination directories are created automatically if they do not exist
 - numeric ownership is preserved during transfer
 
+---
+
 ## Examples
 
-Preview what would happen with zstd level 9 and 4 parallel jobs:
-
-```bash
-zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4 --dry-run
-```
-
-Run with default settings (gzip, 1 job):
+Archive top-level directories (default behavior):
 
 ```bash
 zipsend --src=/mnt/cache --dst=/mnt/disk5
 ```
 
-Run with zstd level 6 and 8 parallel jobs, overwriting any existing archives:
+Use zstd level 9 with four parallel jobs:
 
 ```bash
-zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:6 --jobs=8 --no-preserve
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4
 ```
+
+Archive immediate subdirectories instead:
+
+```bash
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
+```
+
+Overwrite existing archives:
+
+```bash
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --no-preserve
+```
+
+Preview operations:
+
+```bash
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --dry-run
+```
+
+---
 
 ## Output
 
-During Phase 1, each job prints immediately when it starts and again when it finishes:
+During Phase 1, each worker prints when it starts and again when it finishes:
 
 ```text
-=== Phase 1: Archiving subfolders (4 jobs) ===
+=== Phase 1: Archiving folders (4 jobs) ===
 
-[START] /mnt/cache/appdata/plex (24.30 GB)
-[START] /mnt/cache/appdata/nginx (45.20 MB)
-[DONE]  /mnt/cache/appdata/nginx
-          Raw size:   45.20 MB
-          Compressed: 31.10 MB (31.2% smaller)
-          -> /mnt/cache/appdata/nginx.tar.zst
-[DONE]  /mnt/cache/appdata/plex
+[START] /mnt/cache/appdata (24.30 GB)
+
+[DONE]  /mnt/cache/appdata
           Raw size:   24.30 GB
           Compressed: 18.70 GB (23.0% smaller)
-          -> /mnt/cache/appdata/plex.tar.zst
+          -> /mnt/cache/appdata.tar.zst
 ```
 
+When using `--sub`, the output references the individual subdirectories instead.
+
 After archiving, Phase 2 transfers the generated archives:
+
+Default mode:
+
+```text
+=== Phase 2: Rsyncing to destination ===
+
+[RSYNC] /mnt/cache/ -> /mnt/disk5/
+```
+
+Using `--sub`:
 
 ```text
 === Phase 2: Rsyncing to destination ===
@@ -209,13 +281,17 @@ A summary is printed at the end:
 =========================================
 ```
 
-When using `--dry-run`, the summary changes to "Would archive" and no compressed size is reported because no archives are created.
+When using `--dry-run`, the summary changes to **Would archive**, and no compressed-size statistics are reported because no archives are created.
+
+---
 
 ## Notes
 
-- Archives are created alongside the original folders. Ensure the source disk has enough free space before running.
+- By default, archives are created in the source root directory.
+- When using `--sub`, archives are created alongside each archived subdirectory.
 - Existing archives are skipped unless `--no-preserve` is specified.
-- Only archive files are transferred to the destination. The original directories remain on the source.
-- Destination top-level directories are created automatically, inheriting the source directory's permissions and ownership when first created.
+- Only archive files are transferred. Original directories remain on the source.
+- Destination directories are created automatically, inheriting the source directory's permissions and ownership when first created.
 - The rsync phase begins only after all archive jobs have completed.
-- Errors during one archive do not stop remaining jobs from completing.
+- Errors during one archive do not stop remaining archive jobs from completing.
+````
