@@ -21,6 +21,7 @@ type config struct {
 	noPreserve bool
 	dryRun     bool
 	jobs       int
+	subDirs    bool
 }
 
 type workItem struct {
@@ -45,49 +46,53 @@ func main() {
 	noPreserve := flag.Bool("no-preserve", false, "Overwrite existing archives (default: skip)")
 	dryRun := flag.Bool("dry-run", false, "Preview actions without doing anything")
 	jobs := flag.Int("jobs", 1, "Number of parallel archive jobs (default: 1)")
+	subDirs := flag.Bool("sub", false, "Archive subfolders one level deep instead of top-level folders")
 
 	flag.Usage = func() {
 		fmt.Print(`
-zipsend — archive subfolders and rsync them to a destination
+zipsend — archive folders and rsync them to a destination
 
 USAGE:
-  zipsend --src=<path> --dst=<path> [options]
+zipsend --src=<path> --dst=<path> [options]
 
 REQUIRED:
-  --src=<path>       Source root directory (e.g. /mnt/cache)
-                     Subfolders one level deep under each top-level dir
-                     will be individually archived.
-  --dst=<path>       Destination root directory (e.g. /mnt/disk5)
-                     Top-level dirs are rsynced here after archiving.
+--src=<path>       Source root directory (e.g. /mnt/cache)
+                   Top-level dirs will be individually archived.
+
+--dst=<path>       Destination root directory (e.g. /mnt/disk5)
+                   Archives are rsynced here after creation.
 
 OPTIONS:
-  --c=<compressor>   Compressor to use. One of:
-                       gzip        standard gzip (default)
-                       zstd        zstd at default level 3
-                       zstd:N      zstd at level N, where N is 1-19
-                                   1  = fastest, least compression
-                                   3  = default balance
-                                   9  = good compression
-                                   19 = maximum compression, slowest
-  --jobs=N           Number of subfolders to archive in parallel (default: 1)
-                     Each job runs its own archive process.
-  --no-preserve      Overwrite existing archives. Without this flag,
-                     any subfolder that already has an archive is skipped.
-  --dry-run          Preview what would be archived and rsynced.
-                     No files are created or transferred.
-  --help             Show this help message.
+--sub              Change behavior to archive subfolders one level deep
+                   under each top-level directory instead of the top-level
+                   directories themselves.
+
+--c=<compressor>   Compressor to use. One of:
+                     gzip        standard gzip (default)
+                     zstd        zstd at default level 3
+                     zstd:N      zstd at level N, where N is 1-19
+                                 1  = fastest, least compression
+                                 3  = default balance
+                                 9  = good compression
+                                 19 = maximum compression, slowest
+--jobs=N           Number of folders to archive in parallel (default: 1)
+                   Each job runs its own archive process.
+
+--no-preserve      Overwrite existing archives. Without this flag,
+                   any folder that already has an archive is skipped.
+
+--dry-run          Preview what would be archived and rsynced.
+                   No files are created or transferred.
+
+--help             Show this help message.
 
 EXAMPLES:
-  # Dry run with zstd level 9, 4 parallel jobs
-  zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4 --dry-run
+# Archive top-level dirs in cache to disk5 using zstd
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4
 
-  # Run for real with gzip
-  zipsend --src=/mnt/cache --dst=/mnt/disk5
-
-  # Run with zstd level 6, overwrite existing archives
-  zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:6 --jobs=8 --no-preserve
-
-`)
+# Archive SUB-folders one level deep instead of top-level dirs
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
+	`)
 	}
 
 	flag.Parse()
@@ -123,6 +128,7 @@ EXAMPLES:
 		noPreserve: *noPreserve,
 		dryRun:     *dryRun,
 		jobs:       *jobs,
+		subDirs:    *subDirs,
 	}
 
 	if cfg.dryRun {
@@ -140,38 +146,55 @@ EXAMPLES:
 		os.Exit(0)
 	}
 
-	// Build a flat list of all subfolders across all top-level dirs
-	// Use a seen map to guarantee no duplicates
+	// Build a flat list of work items
 	seen := make(map[string]struct{})
 	var work []workItem
 
-	for _, topDir := range topDirs {
-		subs, err := subdirs(topDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERROR] Reading %s: %v\n", topDir, err)
-			continue
-		}
-		for _, sub := range subs {
-			cleanSub := filepath.Clean(sub)
-			if _, already := seen[cleanSub]; already {
+	if cfg.subDirs {
+		for _, topDir := range topDirs {
+			subs, err := subdirs(topDir)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] Reading %s: %v\n", topDir, err)
 				continue
 			}
-			seen[cleanSub] = struct{}{}
-			archiveName := filepath.Base(cleanSub) + archiveExt(cfg.compressor)
-			archivePath := filepath.Join(topDir, archiveName)
-			work = append(work, workItem{sub: cleanSub, archivePath: archivePath})
+			for _, sub := range subs {
+				cleanSub := filepath.Clean(sub)
+				if _, already := seen[cleanSub]; already {
+					continue
+				}
+				seen[cleanSub] = struct{}{}
+				archiveName := filepath.Base(cleanSub) + archiveExt(cfg.compressor)
+				archivePath := filepath.Join(topDir, archiveName)
+				work = append(work, workItem{sub: cleanSub, archivePath: archivePath})
+			}
+		}
+	} else {
+		for _, topDir := range topDirs {
+			cleanTop := filepath.Clean(topDir)
+			if _, already := seen[cleanTop]; already {
+				continue
+			}
+			seen[cleanTop] = struct{}{}
+			archiveName := filepath.Base(cleanTop) + archiveExt(cfg.compressor)
+			// Archives drop directly into the root src dir
+			archivePath := filepath.Join(cfg.src, archiveName)
+			work = append(work, workItem{sub: cleanTop, archivePath: archivePath})
 		}
 	}
 
 	if len(work) == 0 {
-		fmt.Println("No subfolders found to archive under", cfg.src)
+		fmt.Println("No folders found to archive under", cfg.src)
 		os.Exit(0)
 	}
 
-	fmt.Printf("Found %d subfolders to process across %d top-level dirs\n\n", len(work), len(topDirs))
+	if cfg.subDirs {
+		fmt.Printf("Found %d subfolders to process across %d top-level dirs\n\n", len(work), len(topDirs))
+	} else {
+		fmt.Printf("Found %d top-level folders to process\n\n", len(work))
+	}
 
-	// Phase 1: archive subfolders
-	fmt.Printf("=== Phase 1: Archiving subfolders (%d jobs) ===\n\n", cfg.jobs)
+	// Phase 1: archive folders
+	fmt.Printf("=== Phase 1: Archiving folders (%d jobs) ===\n\n", cfg.jobs)
 
 	var (
 		totalArchived        atomic.Int64
@@ -250,25 +273,40 @@ EXAMPLES:
 	}
 	wg.Wait()
 
-	// Phase 2: rsync top-level dirs to dst (sequential, after all archiving done)
+	// Phase 2: rsync dirs to dst (sequential, after all archiving done)
 	fmt.Println()
 	fmt.Println("=== Phase 2: Rsyncing to destination ===")
 	fmt.Println()
 
 	var rsyncErrors int64
-	for _, topDir := range topDirs {
-		rel, _ := filepath.Rel(cfg.src, topDir)
-		dstDir := filepath.Join(cfg.dst, rel)
 
-		if cfg.dryRun {
-			fmt.Printf("[DRY]   Would rsync: %s/\n          -> %s/\n", topDir, dstDir)
-			continue
+	if cfg.subDirs {
+		// Old behavior: sync the top-level directories, matching rel paths
+		for _, topDir := range topDirs {
+			rel, _ := filepath.Rel(cfg.src, topDir)
+			dstDir := filepath.Join(cfg.dst, rel)
+
+			if cfg.dryRun {
+				fmt.Printf("[DRY]   Would rsync: %s/\n          -> %s/\n", topDir, dstDir)
+				continue
+			}
+
+			fmt.Printf("[RSYNC] %s/ -> %s/\n", topDir, dstDir)
+			if err := rsync(cfg.compressor, topDir, dstDir); err != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", topDir, err)
+				rsyncErrors++
+			}
 		}
-
-		fmt.Printf("[RSYNC] %s/ -> %s/\n", topDir, dstDir)
-		if err := rsync(cfg.compressor, topDir, dstDir); err != nil {
-			fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", topDir, err)
-			rsyncErrors++
+	} else {
+		// New Default: Sync the source root directly to the destination root
+		if cfg.dryRun {
+			fmt.Printf("[DRY]   Would rsync: %s/\n          -> %s/\n", cfg.src, cfg.dst)
+		} else {
+			fmt.Printf("[RSYNC] %s/ -> %s/\n", cfg.src, cfg.dst)
+			if err := rsync(cfg.compressor, cfg.src, cfg.dst); err != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", cfg.src, err)
+				rsyncErrors++
+			}
 		}
 	}
 
@@ -294,7 +332,7 @@ EXAMPLES:
 	fmt.Println("=========================================")
 }
 
-// processItem handles a single subfolder archive job.
+// processItem handles a single folder archive job.
 func processItem(cfg config, item workItem) result {
 	res := result{sub: item.sub, archivePath: item.archivePath, rawSize: item.size}
 
@@ -353,7 +391,7 @@ func archive(compressor string, zstdLevel int, src, dst string) error {
 
 // rsync creates the destination directory (mirroring the source dir's
 // permissions and ownership) and transfers only archive files into it.
-// No recursion, no other files — the source subfolders stay behind.
+// No recursion, no other files — the source folders stay behind.
 func rsync(compressor string, src, dst string) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
