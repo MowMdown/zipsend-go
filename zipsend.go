@@ -265,7 +265,7 @@ EXAMPLES:
 		}
 
 		fmt.Printf("[RSYNC] %s/ -> %s/\n", topDir, dstDir)
-		if err := rsync(topDir, dstDir); err != nil {
+		if err := rsync(cfg.compressor, topDir, dstDir); err != nil {
 			fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", topDir, err)
 			rsyncErrors++
 		}
@@ -350,12 +350,33 @@ func archive(compressor string, zstdLevel int, src, dst string) error {
 	}
 }
 
-// rsync transfers a top-level directory to the destination.
-func rsync(src, dst string) error {
-	cmd := exec.Command("rsync", "-aHAXx", "--numeric-ids",
-		strings.TrimRight(src, "/")+"/",
+// rsync creates the destination directory and transfers only archive files into
+// it. No recursion, no other files — the source subfolders stay behind.
+func rsync(compressor string, src, dst string) error {
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		return fmt.Errorf("mkdir dst: %w", err)
+	}
+	ext := archiveExt(compressor)
+	cmd := exec.Command("rsync",
+		"--numeric-ids",
+		"--no-recursive",           // flat transfer only
+		"--files-from=-",           // read file list from stdin
+		"--include=*"+ext,          // archive files only
+		strings.TrimRight(src, "/"),
 		dst+"/",
 	)
+	// Build the list of archive files to send via stdin
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return fmt.Errorf("reading src: %w", err)
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ext) {
+			names = append(names, e.Name())
+		}
+	}
+	cmd.Stdin = strings.NewReader(strings.Join(names, "\n"))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
