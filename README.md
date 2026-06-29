@@ -1,4 +1,3 @@
-````markdown
 # zipsend
 
 A command-line tool written in Go that archives directories into compressed tar archives and transfers only the resulting archive files to a destination using rsync.
@@ -294,4 +293,3 @@ When using `--dry-run`, the summary changes to **Would archive**, and no compres
 - Destination directories are created automatically, inheriting the source directory's permissions and ownership when first created.
 - The rsync phase begins only after all archive jobs have completed.
 - Errors during one archive do not stop remaining archive jobs from completing.
-````
