@@ -157,8 +157,6 @@ zstd level reference:
 | `9` | High compression |
 | `19` | Maximum compression, slowest |
 
-When using multiple archive jobs with zstd, each archive process uses a single compression thread (`-T1`) to avoid CPU contention.
-
 ---
 
 ## rsync behavior
