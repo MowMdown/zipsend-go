@@ -415,24 +415,24 @@ func TestScanArchives_MixedExtensions(t *testing.T) {
 		t.Fatalf("scanArchives: %v", err)
 	}
 
-	got := map[string]string{} // archivePath -> dstDir
+	got := map[string]string{} // archivePath -> finalDir
 	for _, it := range items {
-		got[it.archivePath] = it.dstDir
+		got[it.archivePath] = it.finalDir
 	}
 
 	wantGz := filepath.Join(src, "someapp.tar.gz")
 	wantZst := filepath.Join(src, "someotherapp.tar.zst")
 
-	if dstDir, ok := got[wantGz]; !ok {
+	if finalDir, ok := got[wantGz]; !ok {
 		t.Errorf("expected to find archive item for %s", wantGz)
-	} else if dstDir != filepath.Join(dst, "someapp") {
-		t.Errorf("dstDir for someapp.tar.gz = %s, want %s", dstDir, filepath.Join(dst, "someapp"))
+	} else if finalDir != filepath.Join(dst, "someapp") {
+		t.Errorf("finalDir for someapp.tar.gz = %s, want %s", finalDir, filepath.Join(dst, "someapp"))
 	}
 
-	if dstDir, ok := got[wantZst]; !ok {
+	if finalDir, ok := got[wantZst]; !ok {
 		t.Errorf("expected to find archive item for %s", wantZst)
-	} else if dstDir != filepath.Join(dst, "someotherapp") {
-		t.Errorf("dstDir for someotherapp.tar.zst = %s, want %s", dstDir, filepath.Join(dst, "someotherapp"))
+	} else if finalDir != filepath.Join(dst, "someotherapp") {
+		t.Errorf("finalDir for someotherapp.tar.zst = %s, want %s", finalDir, filepath.Join(dst, "someotherapp"))
 	}
 
 	if len(items) != 2 {
@@ -477,7 +477,7 @@ func TestScanArchives_NonexistentSrc(t *testing.T) {
 func TestScanArchives_DstNameCollisionAcrossExtensions(t *testing.T) {
 	// If both someapp.tar.gz and someapp.tar.zst exist (shouldn't normally
 	// happen, but defend against it), both should still be discovered —
-	// they'll target the same dstDir, which the caller (overwrite logic)
+	// they'll target the same finalDir, which the caller (overwrite logic)
 	// is responsible for handling, not scanArchives itself.
 	src := t.TempDir()
 	dst := t.TempDir()
@@ -494,8 +494,8 @@ func TestScanArchives_DstNameCollisionAcrossExtensions(t *testing.T) {
 		t.Fatalf("got %d items, want 2", len(items))
 	}
 	for _, it := range items {
-		if it.dstDir != filepath.Join(dst, "someapp") {
-			t.Errorf("dstDir = %s, want %s", it.dstDir, filepath.Join(dst, "someapp"))
+		if it.finalDir != filepath.Join(dst, "someapp") {
+			t.Errorf("finalDir = %s, want %s", it.finalDir, filepath.Join(dst, "someapp"))
 		}
 	}
 }
@@ -524,12 +524,13 @@ func TestArchiveAndExtract_Gzip_RoundTrip(t *testing.T) {
 	}
 
 	extractDst := t.TempDir()
-	outDir := filepath.Join(extractDst, "myfolder")
-	if err := extractArchive(archivePath, outDir); err != nil {
+	// extractArchive's dstDir param is the PARENT the archive's own
+	// "myfolder/" entry should land in — not a folder named "myfolder" itself.
+	if err := extractArchive(archivePath, extractDst); err != nil {
 		t.Fatalf("extractArchive (gzip): %v", err)
 	}
 
-	gotA, err := os.ReadFile(filepath.Join(outDir, "myfolder", "a.txt"))
+	gotA, err := os.ReadFile(filepath.Join(extractDst, "myfolder", "a.txt"))
 	if err != nil {
 		t.Fatalf("reading extracted a.txt: %v", err)
 	}
@@ -537,12 +538,17 @@ func TestArchiveAndExtract_Gzip_RoundTrip(t *testing.T) {
 		t.Errorf("a.txt content = %q, want %q", gotA, "hello world")
 	}
 
-	gotB, err := os.ReadFile(filepath.Join(outDir, "myfolder", "nested", "b.txt"))
+	gotB, err := os.ReadFile(filepath.Join(extractDst, "myfolder", "nested", "b.txt"))
 	if err != nil {
 		t.Fatalf("reading extracted nested/b.txt: %v", err)
 	}
 	if string(gotB) != "nested content" {
 		t.Errorf("nested/b.txt content = %q, want %q", gotB, "nested content")
+	}
+
+	// Must NOT produce a doubled-up myfolder/myfolder nesting.
+	if _, err := os.Stat(filepath.Join(extractDst, "myfolder", "myfolder")); err == nil {
+		t.Errorf("found doubled-up nested folder myfolder/myfolder")
 	}
 }
 
@@ -565,17 +571,20 @@ func TestArchiveAndExtract_Zstd_RoundTrip(t *testing.T) {
 	}
 
 	extractDst := t.TempDir()
-	outDir := filepath.Join(extractDst, "myfolder")
-	if err := extractArchive(archivePath, outDir); err != nil {
+	if err := extractArchive(archivePath, extractDst); err != nil {
 		t.Fatalf("extractArchive (zstd): %v", err)
 	}
 
-	got, err := os.ReadFile(filepath.Join(outDir, "myfolder", "a.txt"))
+	got, err := os.ReadFile(filepath.Join(extractDst, "myfolder", "a.txt"))
 	if err != nil {
 		t.Fatalf("reading extracted a.txt: %v", err)
 	}
 	if string(got) != "zstd round trip content" {
 		t.Errorf("a.txt content = %q, want %q", got, "zstd round trip content")
+	}
+
+	if _, err := os.Stat(filepath.Join(extractDst, "myfolder", "myfolder")); err == nil {
+		t.Errorf("found doubled-up nested folder myfolder/myfolder")
 	}
 }
 
@@ -594,12 +603,13 @@ func TestExtractArchive_CreatesDestinationDir(t *testing.T) {
 
 	extractDst := t.TempDir()
 	// Destination is multiple levels deep and does not exist yet.
-	outDir := filepath.Join(extractDst, "does", "not", "exist", "yet", "app")
-	if err := extractArchive(archivePath, outDir); err != nil {
+	// The archive's own "app/" entry will land inside this parent dir.
+	deepParent := filepath.Join(extractDst, "does", "not", "exist", "yet")
+	if err := extractArchive(archivePath, deepParent); err != nil {
 		t.Fatalf("extractArchive: %v", err)
 	}
-	if _, err := os.Stat(outDir); err != nil {
-		t.Fatalf("destination dir was not created: %v", err)
+	if _, err := os.Stat(filepath.Join(deepParent, "app", "cfg.yml")); err != nil {
+		t.Fatalf("extracted file not found at expected deep path: %v", err)
 	}
 }
 
@@ -658,7 +668,9 @@ func TestEndToEnd_ExtractScenario(t *testing.T) {
 		t.Fatalf("archive someotherapp: %v", err)
 	}
 
-	// Now run the scan + extract pipeline exactly as runExtract would.
+	// Now run the scan + extract pipeline exactly as runExtract would:
+	// extract each archive into appdataDst itself (the archive already
+	// contains its own top-level folder), not into finalDir.
 	items, err := scanArchives(appdataSrc, appdataDst)
 	if err != nil {
 		t.Fatalf("scanArchives: %v", err)
@@ -667,13 +679,14 @@ func TestEndToEnd_ExtractScenario(t *testing.T) {
 		t.Fatalf("got %d items, want 2", len(items))
 	}
 	for _, it := range items {
-		if err := extractArchive(it.archivePath, it.dstDir); err != nil {
+		if err := extractArchive(it.archivePath, appdataDst); err != nil {
 			t.Fatalf("extractArchive(%s): %v", it.archivePath, err)
 		}
 	}
 
-	// Verify final layout matches the user's expectation.
-	gotConfig, err := os.ReadFile(filepath.Join(appdataDst, "someapp", "someapp", "config.json"))
+	// Verify final layout matches the user's expectation: exactly one
+	// "someapp" / "someotherapp" level, not a doubled-up nested folder.
+	gotConfig, err := os.ReadFile(filepath.Join(appdataDst, "someapp", "config.json"))
 	if err != nil {
 		t.Fatalf("expected extracted file not found: %v", err)
 	}
@@ -681,18 +694,165 @@ func TestEndToEnd_ExtractScenario(t *testing.T) {
 		t.Errorf("config.json content mismatch: %q", gotConfig)
 	}
 
-	gotData, err := os.ReadFile(filepath.Join(appdataDst, "someotherapp", "someotherapp", "data", "file.txt"))
+	gotData, err := os.ReadFile(filepath.Join(appdataDst, "someotherapp", "data", "file.txt"))
 	if err != nil {
 		t.Fatalf("expected extracted file not found: %v", err)
 	}
 	if string(gotData) != "some other app data" {
 		t.Errorf("file.txt content mismatch: %q", gotData)
 	}
+
+	// Explicitly assert the double-nested bug is NOT present.
+	if _, err := os.Stat(filepath.Join(appdataDst, "someapp", "someapp")); err == nil {
+		t.Errorf("found doubled-up nested folder someapp/someapp — extraction is one level too deep")
+	}
+	if _, err := os.Stat(filepath.Join(appdataDst, "someotherapp", "someotherapp")); err == nil {
+		t.Errorf("found doubled-up nested folder someotherapp/someotherapp — extraction is one level too deep")
+	}
 }
 
 // ---------------------------------------------------------------------------
-// Overwrite / skip semantics (logic only, no real archiving needed)
+// rsync overwrite protection (integration, requires rsync binary)
 // ---------------------------------------------------------------------------
+
+func TestRsync_SkipsExistingArchivesWithoutOverwrite(t *testing.T) {
+	requireBin(t, "rsync")
+
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mkTree(t, src, map[string]string{
+		"show1.tar.gz": "new content for show1",
+		"show2.tar.gz": "new content for show2",
+	})
+	// Pre-populate dst with an existing archive for show1 that must survive untouched.
+	mustMkdirAll(t, dst)
+	if err := os.WriteFile(filepath.Join(dst, "show1.tar.gz"), []byte("OLD CONTENT - MUST NOT BE OVERWRITTEN"), 0644); err != nil {
+		t.Fatalf("seed dst: %v", err)
+	}
+
+	if err := rsync("gzip", src, dst, false); err != nil {
+		t.Fatalf("rsync: %v", err)
+	}
+
+	// show1.tar.gz at dst must be untouched.
+	got, err := os.ReadFile(filepath.Join(dst, "show1.tar.gz"))
+	if err != nil {
+		t.Fatalf("reading dst show1.tar.gz: %v", err)
+	}
+	if string(got) != "OLD CONTENT - MUST NOT BE OVERWRITTEN" {
+		t.Errorf("show1.tar.gz at dst was overwritten: got %q", got)
+	}
+
+	// show2.tar.gz did not previously exist, so it must have been transferred.
+	got2, err := os.ReadFile(filepath.Join(dst, "show2.tar.gz"))
+	if err != nil {
+		t.Fatalf("show2.tar.gz was not transferred: %v", err)
+	}
+	if string(got2) != "new content for show2" {
+		t.Errorf("show2.tar.gz content = %q, want %q", got2, "new content for show2")
+	}
+}
+
+func TestRsync_OverwriteTrueReplacesExisting(t *testing.T) {
+	requireBin(t, "rsync")
+
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mkTree(t, src, map[string]string{
+		"show1.tar.gz": "new content for show1",
+	})
+	mustMkdirAll(t, dst)
+	if err := os.WriteFile(filepath.Join(dst, "show1.tar.gz"), []byte("old content"), 0644); err != nil {
+		t.Fatalf("seed dst: %v", err)
+	}
+
+	if err := rsync("gzip", src, dst, true); err != nil {
+		t.Fatalf("rsync: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dst, "show1.tar.gz"))
+	if err != nil {
+		t.Fatalf("reading dst show1.tar.gz: %v", err)
+	}
+	if string(got) != "new content for show1" {
+		t.Errorf("show1.tar.gz content = %q, want overwritten content %q", got, "new content for show1")
+	}
+}
+
+func TestRsync_AllExistingNoOverwrite_NoErrorNoTransfer(t *testing.T) {
+	requireBin(t, "rsync")
+
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mkTree(t, src, map[string]string{
+		"show1.tar.gz": "src content",
+	})
+	mustMkdirAll(t, dst)
+	if err := os.WriteFile(filepath.Join(dst, "show1.tar.gz"), []byte("dst content"), 0644); err != nil {
+		t.Fatalf("seed dst: %v", err)
+	}
+
+	// Every candidate file already exists at dst — rsync should be a no-op
+	// (and importantly should NOT error out just because there was nothing to send).
+	if err := rsync("gzip", src, dst, false); err != nil {
+		t.Fatalf("rsync returned error when everything was already present: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dst, "show1.tar.gz"))
+	if err != nil {
+		t.Fatalf("reading dst show1.tar.gz: %v", err)
+	}
+	if string(got) != "dst content" {
+		t.Errorf("show1.tar.gz at dst was modified: got %q, want unchanged %q", got, "dst content")
+	}
+}
+
+func TestRsync_DoesNotTouchUnrelatedExtensions(t *testing.T) {
+	requireBin(t, "rsync")
+
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mkTree(t, src, map[string]string{
+		"show1.tar.gz":  "gz content",
+		"show1.tar.zst": "zst content, should be ignored since compressor=gzip",
+	})
+	mustMkdirAll(t, dst)
+
+	if err := rsync("gzip", src, dst, false); err != nil {
+		t.Fatalf("rsync: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dst, "show1.tar.gz")); err != nil {
+		t.Errorf("expected show1.tar.gz to be transferred: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "show1.tar.zst")); err == nil {
+		t.Errorf("show1.tar.zst should not have been transferred when compressor=gzip")
+	}
+}
+
+func TestRsync_CreatesDestinationDir(t *testing.T) {
+	requireBin(t, "rsync")
+
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "fresh", "nested", "dst")
+
+	mkTree(t, src, map[string]string{
+		"show1.tar.gz": "content",
+	})
+
+	if err := rsync("gzip", src, dst, false); err != nil {
+		t.Fatalf("rsync: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "show1.tar.gz")); err != nil {
+		t.Errorf("expected file transferred into freshly created dst: %v", err)
+	}
+}
+
+
 
 func TestExtractSkipLogic_DestinationExists(t *testing.T) {
 	dst := t.TempDir()

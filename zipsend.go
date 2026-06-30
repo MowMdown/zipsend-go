@@ -33,7 +33,7 @@ type workItem struct {
 
 type extractItem struct {
 	archivePath string // full path to archive in --src
-	dstDir      string // directory to extract into under --dst
+	finalDir    string // the folder that will end up containing the archive's files (dst/<basename>) — used for skip checks and display
 }
 
 type result struct {
@@ -163,6 +163,10 @@ zipsend --extract --src=/mnt/disk5/appdata --dst=/mnt/cache/appdata --jobs=4
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Extract mode
+// ---------------------------------------------------------------------------
+
 // scanArchives scans srcDir (non-recursively) for .tar.gz / .tar.zst files
 // and returns one extractItem per archive, with dstDir computed under dst.
 func scanArchives(srcDir, dst string) ([]extractItem, error) {
@@ -184,7 +188,7 @@ func scanArchives(srcDir, dst string) ([]extractItem, error) {
 		base := strings.TrimSuffix(strings.TrimSuffix(name, ".tar.zst"), ".tar.gz")
 		items = append(items, extractItem{
 			archivePath: filepath.Join(srcDir, name),
-			dstDir:      filepath.Join(dst, base),
+			finalDir:    filepath.Join(dst, base),
 		})
 	}
 	return items, nil
@@ -224,9 +228,9 @@ func runExtract(cfg config) {
 			defer wg.Done()
 			for item := range workCh {
 				// Skip if destination folder already exists and --overwrite not set
-				if _, err := os.Stat(item.dstDir); err == nil && !cfg.overwrite {
+				if _, err := os.Stat(item.finalDir); err == nil && !cfg.overwrite {
 					printMu.Lock()
-					fmt.Printf("[SKIP]  Destination exists (use --overwrite to overwrite): %s\n", item.dstDir)
+					fmt.Printf("[SKIP]  Destination exists (use --overwrite to overwrite): %s\n", item.finalDir)
 					totalSkipped.Add(1)
 					printMu.Unlock()
 					continue
@@ -241,7 +245,7 @@ func runExtract(cfg config) {
 				if cfg.dryRun {
 					fmt.Printf("[DRY]   Would extract: %s\n", item.archivePath)
 					fmt.Printf("          Archive size: %s\n", humanSize(archiveSize))
-					fmt.Printf("          -> %s/\n", item.dstDir)
+					fmt.Printf("          -> %s/\n", item.finalDir)
 					totalExtracted.Add(1)
 					printMu.Unlock()
 					continue
@@ -249,7 +253,12 @@ func runExtract(cfg config) {
 				fmt.Printf("[START] %s (%s)\n", filepath.Base(item.archivePath), humanSize(archiveSize))
 				printMu.Unlock()
 
-				if err := extractArchive(item.archivePath, item.dstDir); err != nil {
+				// Extract into cfg.dst itself — the archive already contains
+				// a top-level folder matching its own basename (e.g.
+				// appdata.tar.gz contains an "appdata/" entry), so extracting
+				// into dst directly produces dst/appdata/... rather than
+				// dst/appdata/appdata/...
+				if err := extractArchive(item.archivePath, cfg.dst); err != nil {
 					printMu.Lock()
 					fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", item.archivePath, err)
 					totalErrors.Add(1)
@@ -258,7 +267,7 @@ func runExtract(cfg config) {
 					printMu.Lock()
 					fmt.Printf("[DONE]  %s\n", filepath.Base(item.archivePath))
 					fmt.Printf("          Archive size: %s\n", humanSize(archiveSize))
-					fmt.Printf("          -> %s/\n", item.dstDir)
+					fmt.Printf("          -> %s/\n", item.finalDir)
 					totalExtracted.Add(1)
 					printMu.Unlock()
 				}
@@ -281,6 +290,10 @@ func runExtract(cfg config) {
 }
 
 // extractArchive extracts a single .tar.gz or .tar.zst archive into dstDir.
+// The archive is expected to already contain a top-level folder matching
+// its own basename, so dstDir should be the PARENT directory the archive's
+// folder should land in (e.g. extracting appdata.tar.gz into dst produces
+// dst/appdata/..., not dst/appdata/appdata/...).
 // The destination directory is created before extraction.
 func extractArchive(archivePath, dstDir string) error {
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
@@ -326,6 +339,10 @@ func extractArchive(archivePath, dstDir string) error {
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
+
+// ---------------------------------------------------------------------------
+// Archive mode
+// ---------------------------------------------------------------------------
 
 // buildArchiveWork constructs the flat list of work items to archive,
 // given the top-level dirs under src and the active config. Subdir read
@@ -501,7 +518,7 @@ func runArchive(cfg config) {
 			}
 
 			fmt.Printf("[RSYNC] %s/ -> %s/\n", topDir, dstDir)
-			if err := rsync(cfg.compressor, topDir, dstDir); err != nil {
+			if err := rsync(cfg.compressor, topDir, dstDir, cfg.overwrite); err != nil {
 				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", topDir, err)
 				rsyncErrors.Add(1)
 			}
@@ -512,7 +529,7 @@ func runArchive(cfg config) {
 			fmt.Printf("[DRY]   Would rsync: %s/\n          -> %s/\n", cfg.src, cfg.dst)
 		} else {
 			fmt.Printf("[RSYNC] %s/ -> %s/\n", cfg.src, cfg.dst)
-			if err := rsync(cfg.compressor, cfg.src, cfg.dst); err != nil {
+			if err := rsync(cfg.compressor, cfg.src, cfg.dst, cfg.overwrite); err != nil {
 				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", cfg.src, err)
 				rsyncErrors.Add(1)
 			}
@@ -605,7 +622,9 @@ func archive(compressor string, zstdLevel int, src, dst string) error {
 // rsync creates the destination directory (mirroring the source dir's
 // permissions and ownership) and transfers only archive files into it.
 // No recursion, no other files — the source folders stay behind.
-func rsync(compressor string, src, dst string) error {
+// If overwrite is false, any archive that already exists at dst is
+// excluded from the transfer (and reported) rather than being clobbered.
+func rsync(compressor string, src, dst string, overwrite bool) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return fmt.Errorf("stat src: %w", err)
@@ -636,6 +655,24 @@ func rsync(compressor string, src, dst string) error {
 			names = append(names, e.Name())
 		}
 	}
+
+	if !overwrite {
+		var filtered []string
+		for _, name := range names {
+			if _, err := os.Stat(filepath.Join(dst, name)); err == nil {
+				fmt.Printf("[SKIP]  Archive exists at destination (use --overwrite to overwrite): %s\n", filepath.Join(dst, name))
+				continue
+			}
+			filtered = append(filtered, name)
+		}
+		names = filtered
+	}
+
+	if len(names) == 0 {
+		// Nothing to transfer (everything skipped or src had no matching archives).
+		return nil
+	}
+
 	cmd := exec.Command("rsync",
 		"--numeric-ids",
 		"--no-recursive",
