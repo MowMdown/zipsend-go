@@ -185,7 +185,7 @@ Only archive files (`*.tar.gz` or `*.tar.zst`) are transferred.
 
 ### Using `--sub`
 
-Each top-level directory is synchronized separately, preserving the directory layout while transferring only the archive files.
+Top-level directories are not archived, instead all subdirectorires are individually archived, then copied over.
 
 In both modes:
 
@@ -219,7 +219,7 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 Overwrite existing archives:
 
 ```bash
-zipsend --src=/mnt/cache --dst=/mnt/disk5 --no-preserve
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --overwrite
 ```
 
 Preview operations:
@@ -232,7 +232,11 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --dry-run
 
 ## Output
 
-During Phase 1, each worker prints when it starts and again when it finishes:
+Running:
+
+```bash
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4
+```
 
 ```text
 === Phase 1: Archiving folders (4 jobs) ===
@@ -243,27 +247,31 @@ During Phase 1, each worker prints when it starts and again when it finishes:
           Raw size:   24.30 GB
           Compressed: 18.70 GB (23.0% smaller)
           -> /mnt/cache/appdata.tar.zst
-```
 
-When using `--sub`, the output references the individual subdirectories instead.
-
-After archiving, Phase 2 transfers the generated archives:
-
-Default mode:
-
-```text
 === Phase 2: Rsyncing to destination ===
 
-[RSYNC] /mnt/cache/ -> /mnt/disk5/
+[RSYNC] /mnt/cache/appdata.tar.zst -> /mnt/disk5/appdata.tar.zst
 ```
 
-Using `--sub`:
+Running:
+
+```bash
+zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4 --sub
+```
 
 ```text
+=== Phase 1: Archiving folders (4 jobs) ===
+
+[START] /mnt/cache/appdata/plexmediaserver (24.30 GB)
+
+[DONE]  /mnt/cache/appdata
+          Raw size:   24.30 GB
+          Compressed: 18.70 GB (23.0% smaller)
+          -> /mnt/cache/appdata/plexmediaserver.tar.zst
+
 === Phase 2: Rsyncing to destination ===
 
-[RSYNC] /mnt/cache/appdata/ -> /mnt/disk5/appdata/
-[RSYNC] /mnt/cache/games/ -> /mnt/disk5/games/
+[RSYNC] /mnt/cache/appdata/plexmediaserver.tar.zst -> /mnt/disk5/appdata/plexmediaserver.tar.zst
 ```
 
 A summary is printed at the end:
@@ -286,7 +294,7 @@ When using `--dry-run`, the summary changes to **Would archive**, and no compres
 
 - By default, archives are created in the source root directory.
 - When using `--sub`, archives are created alongside each archived subdirectory.
-- Existing archives are skipped unless `--no-preserve` is specified.
+- Existing archives are skipped unless `--overwrite` is specified.
 - Only archive files are transferred. Original directories remain on the source.
 - Destination directories are created automatically, inheriting the source directory's permissions and ownership when first created.
 - The rsync phase begins only after all archive jobs have completed.
