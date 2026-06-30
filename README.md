@@ -135,7 +135,7 @@ zipsend --src=<path> --dst=<path> [options]
 | `--sub` | off | Archive immediate subdirectories instead of top-level directories. |
 | `--c=<compressor>` | `gzip` | Compressor to use. See compressor options below. |
 | `--jobs=N` | `1` | Number of folders to archive in parallel. Each job runs its own archive process. |
-| `--no-preserve` | off | Overwrite existing archives. Without this flag, folders with existing archives are skipped. |
+| `--overwrite` | off | Overwrite existing archives. Without this flag, folders with existing archives are skipped. |
 | `--dry-run` | off | Preview what would be archived and transferred. No files are created or copied. |
 | `--help` | | Print usage information. |
 
