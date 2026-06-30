@@ -18,16 +18,22 @@ type config struct {
 	dst        string
 	compressor string
 	zstdLevel  int
-	noPreserve bool
+	overwrite  bool
 	dryRun     bool
 	jobs       int
 	subDirs    bool
+	extract    bool
 }
 
 type workItem struct {
 	sub         string
 	archivePath string
 	size        int64
+}
+
+type extractItem struct {
+	archivePath string // full path to archive in --src
+	dstDir      string // directory to extract into under --dst
 }
 
 type result struct {
@@ -43,31 +49,40 @@ func main() {
 	help := flag.Bool("help", false, "Show this help message")
 	dst := flag.String("dst", "", "Destination directory (e.g. /mnt/disk5)")
 	comp := flag.String("c", "gzip", "Compressor: gzip or zstd")
-	noPreserve := flag.Bool("no-preserve", false, "Overwrite existing archives (default: skip)")
+	overwrite := flag.Bool("overwrite", false, "Overwrite existing folders/archives (default: skip)")
 	dryRun := flag.Bool("dry-run", false, "Preview actions without doing anything")
-	jobs := flag.Int("jobs", 1, "Number of parallel archive jobs (default: 1)")
+	jobs := flag.Int("jobs", 1, "Number of parallel jobs (default: 1)")
 	subDirs := flag.Bool("sub", false, "Archive subfolders one level deep instead of top-level folders")
+	extract := flag.Bool("extract", false, "Extract archives from --src into --dst")
 
 	flag.Usage = func() {
 		fmt.Print(`
-zipsend — archive folders and rsync them to a destination
+zipsend — archive folders and rsync them to a destination, or extract archives back
 
 USAGE:
 zipsend --src=<path> --dst=<path> [options]
 
 REQUIRED:
---src=<path>       Source root directory (e.g. /mnt/cache)
-                   Top-level dirs will be individually archived.
+--src=<path>       Source root directory.
+                   Archive mode: top-level dirs are individually archived.
+                   Extract mode: flat directory of archives to extract.
 
---dst=<path>       Destination root directory (e.g. /mnt/disk5)
-                   Archives are rsynced here after creation.
+--dst=<path>       Destination root directory.
+                   Archive mode: archives are rsynced here after creation.
+                   Extract mode: archives are extracted here, each into a
+                   named subfolder matching the archive name.
 
 OPTIONS:
---sub              Change behavior to archive subfolders one level deep
+--extract          Extract archives from --src into --dst instead of archiving.
+                   Scans --src for .tar.gz and .tar.zst files and extracts each
+                   into --dst/<basename>/ (e.g. someapp.tar.gz -> dst/someapp/).
+                   Respects --overwrite, --dry-run, and --jobs.
+
+--sub              Archive mode only: archive subfolders one level deep
                    under each top-level directory instead of the top-level
                    directories themselves.
 
---c=<compressor>   Compressor to use. One of:
+--c=<compressor>   Archive mode only. Compressor to use. One of:
                      gzip        standard gzip (default)
                      zstd        zstd at default level 3
                      zstd:N      zstd at level N, where N is 1-19
@@ -75,13 +90,13 @@ OPTIONS:
                                  3  = default balance
                                  9  = good compression
                                  19 = maximum compression, slowest
---jobs=N           Number of folders to archive in parallel (default: 1)
-                   Each job runs its own archive process.
 
---no-preserve      Overwrite existing archives. Without this flag,
-                   any folder that already has an archive is skipped.
+--jobs=N           Number of folders to archive/extract in parallel (default: 1)
 
---dry-run          Preview what would be archived and rsynced.
+--overwrite        Overwrite existing archives or extracted folders.
+                   Without this flag, existing targets are skipped.
+
+--dry-run          Preview what would be archived/extracted.
                    No files are created or transferred.
 
 --help             Show this help message.
@@ -90,8 +105,11 @@ EXAMPLES:
 # Archive top-level dirs in cache to disk5 using zstd
 zipsend --src=/mnt/cache --dst=/mnt/disk5 --c=zstd:9 --jobs=4
 
-# Archive SUB-folders one level deep instead of top-level dirs
+# Archive sub-folders one level deep instead of top-level dirs
 zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
+
+# Extract archives from disk5/appdata back into cache/appdata
+zipsend --extract --src=/mnt/disk5/appdata --dst=/mnt/cache/appdata --jobs=4
 	`)
 	}
 
@@ -108,15 +126,16 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 		os.Exit(1)
 	}
 
-	// Parse --c flag: "gzip", "zstd", or "zstd:N" (N = 1-19)
-	compName, zstdLevel, err := parseCompressor(*comp)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
+	if *jobs < 1 {
+		fmt.Fprintln(os.Stderr, "Error: --jobs must be >= 1")
 		os.Exit(1)
 	}
 
-	if *jobs < 1 {
-		fmt.Fprintln(os.Stderr, "Error: --jobs must be >= 1")
+	// Parse --c flag: "gzip", "zstd", or "zstd:N" (N = 1-19)
+	// Not used in extract mode but parsed regardless for consistency.
+	compName, zstdLevel, err := parseCompressor(*comp)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 
@@ -125,10 +144,11 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 		dst:        filepath.Clean(*dst),
 		compressor: compName,
 		zstdLevel:  zstdLevel,
-		noPreserve: *noPreserve,
+		overwrite:  *overwrite,
 		dryRun:     *dryRun,
 		jobs:       *jobs,
 		subDirs:    *subDirs,
+		extract:    *extract,
 	}
 
 	if cfg.dryRun {
@@ -136,17 +156,182 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 		fmt.Println()
 	}
 
-	// Collect all top-level dirs
-	topDirs, err := subdirs(cfg.src)
+	if cfg.extract {
+		runExtract(cfg)
+	} else {
+		runArchive(cfg)
+	}
+}
+
+// scanArchives scans srcDir (non-recursively) for .tar.gz / .tar.zst files
+// and returns one extractItem per archive, with dstDir computed under dst.
+func scanArchives(srcDir, dst string) ([]extractItem, error) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var items []extractItem
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".tar.zst") {
+			continue
+		}
+		// Strip the archive extension to get the output folder name
+		base := strings.TrimSuffix(strings.TrimSuffix(name, ".tar.zst"), ".tar.gz")
+		items = append(items, extractItem{
+			archivePath: filepath.Join(srcDir, name),
+			dstDir:      filepath.Join(dst, base),
+		})
+	}
+	return items, nil
+}
+
+func runExtract(cfg config) {
+	items, err := scanArchives(cfg.src, cfg.dst)
 	if err != nil {
 		fatalf("Reading src: %v", err)
 	}
-	if len(topDirs) == 0 {
-		fmt.Println("No top-level directories found under", cfg.src)
+
+	if len(items) == 0 {
+		fmt.Println("No archives found under", cfg.src)
 		os.Exit(0)
 	}
 
-	// Build a flat list of work items
+	fmt.Printf("Found %d archive(s) to extract\n\n", len(items))
+	fmt.Printf("=== Extracting archives (%d jobs) ===\n\n", cfg.jobs)
+
+	var (
+		totalExtracted atomic.Int64
+		totalSkipped   atomic.Int64
+		totalErrors    atomic.Int64
+		printMu        sync.Mutex
+	)
+
+	workCh := make(chan extractItem, len(items))
+	for _, item := range items {
+		workCh <- item
+	}
+	close(workCh)
+
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.jobs; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				// Skip if destination folder already exists and --overwrite not set
+				if _, err := os.Stat(item.dstDir); err == nil && !cfg.overwrite {
+					printMu.Lock()
+					fmt.Printf("[SKIP]  Destination exists (use --overwrite to overwrite): %s\n", item.dstDir)
+					totalSkipped.Add(1)
+					printMu.Unlock()
+					continue
+				}
+
+				archiveSize := int64(0)
+				if info, err := os.Stat(item.archivePath); err == nil {
+					archiveSize = info.Size()
+				}
+
+				printMu.Lock()
+				if cfg.dryRun {
+					fmt.Printf("[DRY]   Would extract: %s\n", item.archivePath)
+					fmt.Printf("          Archive size: %s\n", humanSize(archiveSize))
+					fmt.Printf("          -> %s/\n", item.dstDir)
+					totalExtracted.Add(1)
+					printMu.Unlock()
+					continue
+				}
+				fmt.Printf("[START] %s (%s)\n", filepath.Base(item.archivePath), humanSize(archiveSize))
+				printMu.Unlock()
+
+				if err := extractArchive(item.archivePath, item.dstDir); err != nil {
+					printMu.Lock()
+					fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", item.archivePath, err)
+					totalErrors.Add(1)
+					printMu.Unlock()
+				} else {
+					printMu.Lock()
+					fmt.Printf("[DONE]  %s\n", filepath.Base(item.archivePath))
+					fmt.Printf("          Archive size: %s\n", humanSize(archiveSize))
+					fmt.Printf("          -> %s/\n", item.dstDir)
+					totalExtracted.Add(1)
+					printMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	label := "Extracted"
+	if cfg.dryRun {
+		label = "Would extract"
+	}
+
+	fmt.Println()
+	fmt.Println("=========================================")
+	fmt.Printf("  %-28s %d\n", label+":", totalExtracted.Load())
+	fmt.Printf("  %-28s %d\n", "Skipped (folder exists):", totalSkipped.Load())
+	fmt.Printf("  %-28s %d\n", "Errors:", totalErrors.Load())
+	fmt.Println("=========================================")
+}
+
+// extractArchive extracts a single .tar.gz or .tar.zst archive into dstDir.
+// The destination directory is created before extraction.
+func extractArchive(archivePath, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return fmt.Errorf("mkdir dst: %w", err)
+	}
+
+	if strings.HasSuffix(archivePath, ".tar.zst") {
+		// Decompress with zstd piped into tar
+		zstdCmd := exec.Command("zstd", "-T0", "-d", archivePath, "--stdout")
+		tarCmd := exec.Command("tar",
+			"--same-owner", "--numeric-owner",
+			"-xpf", "-",
+			"--xattrs", "--xattrs-include=*.*", "--acls",
+			"-C", dstDir,
+		)
+		pipe, err := zstdCmd.StdoutPipe()
+		if err != nil {
+			return fmt.Errorf("pipe: %w", err)
+		}
+		tarCmd.Stdin = pipe
+		zstdCmd.Stderr = os.Stderr
+		tarCmd.Stderr = os.Stderr
+
+		if err := zstdCmd.Start(); err != nil {
+			return fmt.Errorf("starting zstd: %w", err)
+		}
+		if err := tarCmd.Start(); err != nil {
+			return fmt.Errorf("starting tar: %w", err)
+		}
+		if err := zstdCmd.Wait(); err != nil {
+			return fmt.Errorf("zstd: %w", err)
+		}
+		return tarCmd.Wait()
+	}
+
+	// .tar.gz — tar handles decompression natively
+	cmd := exec.Command("tar",
+		"--same-owner", "--numeric-owner",
+		"-xzpf", archivePath,
+		"--xattrs", "--xattrs-include=*.*", "--acls",
+		"-C", dstDir,
+	)
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// buildArchiveWork constructs the flat list of work items to archive,
+// given the top-level dirs under src and the active config. Subdir read
+// errors are reported via the warn callback (may be nil) and that
+// top-level dir is skipped, rather than aborting the whole run.
+func buildArchiveWork(cfg config, topDirs []string, warn func(string)) []workItem {
 	seen := make(map[string]struct{})
 	var work []workItem
 
@@ -154,7 +339,9 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 		for _, topDir := range topDirs {
 			subs, err := subdirs(topDir)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[ERROR] Reading %s: %v\n", topDir, err)
+				if warn != nil {
+					warn(fmt.Sprintf("Reading %s: %v", topDir, err))
+				}
 				continue
 			}
 			for _, sub := range subs {
@@ -181,6 +368,24 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 			work = append(work, workItem{sub: cleanTop, archivePath: archivePath})
 		}
 	}
+
+	return work
+}
+
+func runArchive(cfg config) {
+	// Collect all top-level dirs
+	topDirs, err := subdirs(cfg.src)
+	if err != nil {
+		fatalf("Reading src: %v", err)
+	}
+	if len(topDirs) == 0 {
+		fmt.Println("No top-level directories found under", cfg.src)
+		os.Exit(0)
+	}
+
+	work := buildArchiveWork(cfg, topDirs, func(msg string) {
+		fmt.Fprintf(os.Stderr, "[ERROR] %s\n", msg)
+	})
 
 	if len(work) == 0 {
 		fmt.Println("No folders found to archive under", cfg.src)
@@ -218,9 +423,9 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 			defer wg.Done()
 			for item := range workCh {
 				// Check skip before doing any expensive work
-				if _, err := os.Stat(item.archivePath); err == nil && !cfg.noPreserve {
+				if _, err := os.Stat(item.archivePath); err == nil && !cfg.overwrite {
 					printMu.Lock()
-					fmt.Printf("[SKIP]  Archive exists (use --no-preserve to overwrite): %s\n", item.archivePath)
+					fmt.Printf("[SKIP]  Archive exists (use --overwrite to overwrite): %s\n", item.archivePath)
 					totalSkipped.Add(1)
 					printMu.Unlock()
 					continue
@@ -258,10 +463,14 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 					fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", res.sub, res.err)
 					totalErrors.Add(1)
 				} else {
-					ratio := 100.0 - (float64(res.compressed)/float64(res.rawSize))*100.0
 					fmt.Printf("[DONE]  %s\n", res.sub)
 					fmt.Printf("          Raw size:   %s\n", humanSize(res.rawSize))
-					fmt.Printf("          Compressed: %s (%.1f%% smaller)\n", humanSize(res.compressed), ratio)
+					if res.rawSize > 0 {
+						ratio := 100.0 - (float64(res.compressed)/float64(res.rawSize))*100.0
+						fmt.Printf("          Compressed: %s (%.1f%% smaller)\n", humanSize(res.compressed), ratio)
+					} else {
+						fmt.Printf("          Compressed: %s\n", humanSize(res.compressed))
+					}
 					fmt.Printf("          -> %s\n", res.archivePath)
 					totalArchived.Add(1)
 					totalBytes.Add(res.rawSize)
@@ -278,10 +487,10 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 	fmt.Println("=== Phase 2: Rsyncing to destination ===")
 	fmt.Println()
 
-	var rsyncErrors int64
+	var rsyncErrors atomic.Int64
 
 	if cfg.subDirs {
-		// Old behavior: sync the top-level directories, matching rel paths
+		// Sync the top-level directories, matching rel paths
 		for _, topDir := range topDirs {
 			rel, _ := filepath.Rel(cfg.src, topDir)
 			dstDir := filepath.Join(cfg.dst, rel)
@@ -294,18 +503,18 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 			fmt.Printf("[RSYNC] %s/ -> %s/\n", topDir, dstDir)
 			if err := rsync(cfg.compressor, topDir, dstDir); err != nil {
 				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", topDir, err)
-				rsyncErrors++
+				rsyncErrors.Add(1)
 			}
 		}
 	} else {
-		// New Default: Sync the source root directly to the destination root
+		// Sync the source root directly to the destination root
 		if cfg.dryRun {
 			fmt.Printf("[DRY]   Would rsync: %s/\n          -> %s/\n", cfg.src, cfg.dst)
 		} else {
 			fmt.Printf("[RSYNC] %s/ -> %s/\n", cfg.src, cfg.dst)
 			if err := rsync(cfg.compressor, cfg.src, cfg.dst); err != nil {
 				fmt.Fprintf(os.Stderr, "[ERROR] rsync failed for %s: %v\n", cfg.src, err)
-				rsyncErrors++
+				rsyncErrors.Add(1)
 			}
 		}
 	}
@@ -323,14 +532,18 @@ zipsend --src=/mnt/cache --dst=/mnt/disk5 --sub
 	fmt.Println("=========================================")
 	fmt.Printf("  %-28s %d\n", label+":", totalArchived.Load())
 	fmt.Printf("  %-28s %d\n", "Skipped (archive exists):", totalSkipped.Load())
-	fmt.Printf("  %-28s %d\n", "Errors:", totalErrors.Load()+rsyncErrors)
+	fmt.Printf("  %-28s %d\n", "Errors:", totalErrors.Load()+rsyncErrors.Load())
 	fmt.Printf("  %-28s %s\n", "Total raw size:", humanSize(rawTotal))
-	if !cfg.dryRun && compTotal > 0 {
+	if !cfg.dryRun && compTotal > 0 && rawTotal > 0 {
 		ratio := 100.0 - (float64(compTotal)/float64(rawTotal))*100.0
 		fmt.Printf("  %-28s %s (%.1f%% smaller)\n", "Total compressed size:", humanSize(compTotal), ratio)
 	}
 	fmt.Println("=========================================")
 }
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
 
 // processItem handles a single folder archive job.
 func processItem(cfg config, item workItem) result {
@@ -360,7 +573,7 @@ func archive(compressor string, zstdLevel int, src, dst string) error {
 			"--xattrs", "--xattrs-include=*.*", "--acls",
 			"-C", srcDir, srcBase,
 		)
-		zstdCmd := exec.Command("zstd", "-T1", fmt.Sprintf("-%d", zstdLevel), "-o", dst)
+		zstdCmd := exec.Command("zstd", "-T0", fmt.Sprintf("-%d", zstdLevel), "-o", dst)
 		pipe, err := tar.StdoutPipe()
 		if err != nil {
 			return fmt.Errorf("pipe: %w", err)
@@ -452,10 +665,12 @@ func subdirs(dir string) ([]string, error) {
 }
 
 // dirSize returns the total size of all files under a directory.
+// Errors on individual files are logged and skipped.
 func dirSize(path string) (int64, error) {
 	var total int64
-	err := filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+	err := filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "[WARN]  Skipping %s: %v\n", p, err)
 			return nil
 		}
 		if !info.IsDir() {
@@ -474,6 +689,9 @@ func archiveExt(compressor string) string {
 }
 
 func humanSize(b int64) string {
+	if b == 0 {
+		return "0 B"
+	}
 	const unit = 1024
 	if b < unit {
 		return fmt.Sprintf("%d B", b)
